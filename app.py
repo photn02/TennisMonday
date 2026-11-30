@@ -13,6 +13,25 @@ A single-file Streamlit app, designed for an iPad at the club door, that:
 * builds the cascade finals from the locked leaderboard, records the
   finals results and announces the Top 4 / final placings.
 
+Sharing and editing
+-------------------
+Tonight's players, draws, scores and finals live in one shared store on the
+server, so every phone or iPad that opens the link sees the same night.
+Viewers' screens refresh automatically every VIEW_REFRESH_SECONDS.
+
+Editing (check-in, draws, scores, finals, reset) needs a sign-in. Add an
+[editors] table to Streamlit secrets, one line per person:
+
+    [editors]
+    Sean = "a-long-password"
+    Jo   = "another-password"
+
+Without an [editors] table everyone can edit (a warning is shown).
+
+The shared store is also saved to the Google Sheet (tab "Tonight") when one
+is configured, otherwise to tonight_state.json next to this script, so a
+server restart in the middle of a night doesn't lose it.
+
 Round 5
 -------
 The blueprint only covers Rounds 1-4. Round 5 uses the same court layout as
@@ -66,8 +85,12 @@ Run:  streamlit run app.py
 
 from __future__ import annotations
 
+import hmac
 import io
+import json
 import os
+import threading
+import time
 import random
 import re
 import uuid
@@ -107,6 +130,12 @@ APP_DIR = Path(__file__).resolve().parent
 HISTORY_PATH = Path(os.environ.get("ATTENDANCE_HISTORY_PATH",
                                    str(APP_DIR / "attendance_history.csv")))
 HISTORY_TAB = "Attendance"
+TONIGHT_TAB = "Tonight"
+TONIGHT_PATH = Path(os.environ.get("TONIGHT_STATE_PATH",
+                                   str(APP_DIR / "tonight_state.json")))
+VIEW_REFRESH_SECONDS = 15
+MAX_SIGN_IN_ATTEMPTS = 5
+SIGN_IN_LOCKOUT_SECONDS = 60
 HISTORY_COLUMNS = ["date", "name"]
 APP_TIMEZONE = os.environ.get("APP_TIMEZONE", "Australia/Sydney")
 
@@ -426,7 +455,7 @@ def _clean_history(df: pd.DataFrame) -> pd.DataFrame:
     return df.sort_values(["date", "name"]).reset_index(drop=True)
 
 
-def _open_worksheet():
+def _open_worksheet(tab: str = HISTORY_TAB, header: list[str] | None = HISTORY_COLUMNS):
     settings = _sheet_settings()
     if settings is None or gspread is None:
         raise HistoryError("Google Sheet is not configured.")
@@ -435,10 +464,12 @@ def _open_worksheet():
         client = gspread.service_account_from_dict(account)
         book = client.open_by_url(url)
         try:
-            return book.worksheet(HISTORY_TAB)
+            return book.worksheet(tab)
         except gspread.WorksheetNotFound:
-            ws = book.add_worksheet(HISTORY_TAB, rows=2000, cols=len(HISTORY_COLUMNS))
-            ws.update(range_name="A1", values=[HISTORY_COLUMNS])
+            ws = book.add_worksheet(tab, rows=2000 if header else 5,
+                                    cols=len(header) if header else 2)
+            if header:
+                ws.update(range_name="A1", values=[header])
             return ws
     except HistoryError:
         raise
@@ -549,19 +580,162 @@ def restore_history_upload() -> None:
 
 
 # --------------------------------------------------------------------------
+# Shared "tonight" store (same for every device) + persistence
+# --------------------------------------------------------------------------
+
+
+def _blank_tonight() -> dict:
+    return {"players_list": [], "match_assignments": {}, "finals": None}
+
+
+def _restore_types(data: dict) -> dict:
+    """JSON turns int dict keys into strings; put them back."""
+    base = _blank_tonight()
+    base.update({k: data.get(k, base[k]) for k in base})
+    ma = base["match_assignments"] or {}
+    if ma:
+        ma["rounds"] = {int(k): v for k, v in ma.get("rounds", {}).items()}
+        ma["slot_map"] = {int(k): v for k, v in ma.get("slot_map", {}).items()}
+        ma["scored_rounds"] = [int(r) for r in ma.get("scored_rounds", [])]
+    base["match_assignments"] = ma
+    return base
+
+
+def _load_persisted_tonight() -> tuple[dict, str | None]:
+    """Read the saved night, if any. Returns (state, error)."""
+    try:
+        if history_backend() == "sheet":
+            raw = _open_worksheet(TONIGHT_TAB, header=None).acell("A1").value or ""
+        elif TONIGHT_PATH.is_file():
+            raw = TONIGHT_PATH.read_text(encoding="utf-8")
+        else:
+            raw = ""
+        return (_restore_types(json.loads(raw)) if raw.strip() else _blank_tonight()), None
+    except Exception as exc:
+        return _blank_tonight(), f"Could not load the saved night: {exc}"
+
+
+def _save_persisted_tonight(dump: str) -> None:
+    if history_backend() == "sheet":
+        ws = _open_worksheet(TONIGHT_TAB, header=None)
+        ws.update(range_name="A1", values=[[dump]])
+    else:
+        TONIGHT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = TONIGHT_PATH.with_suffix(".tmp")
+        tmp.write_text(dump, encoding="utf-8")
+        tmp.replace(TONIGHT_PATH)
+
+
+@st.cache_resource(show_spinner=False)
+def _shared_store() -> dict:
+    """One store per server process, shared by every browser session."""
+    data, error = _load_persisted_tonight()
+    return {"data": data, "lock": threading.Lock(), "load_error": error,
+            "saved": json.dumps(data, sort_keys=True)}
+
+
+def tonight() -> dict:
+    return _shared_store()["data"]
+
+
+def persist_tonight_if_changed() -> None:
+    """Save the shared night if it changed since the last save."""
+    store = _shared_store()
+    with store["lock"]:
+        dump = json.dumps(store["data"], sort_keys=True)
+        if dump == store["saved"]:
+            return
+        try:
+            _save_persisted_tonight(dump)
+            store["saved"] = dump
+            st.session_state["persist_error"] = None
+        except Exception as exc:
+            st.session_state["persist_error"] = (
+                f"Tonight's data is shared, but couldn't be backed up: {exc}")
+
+
+# --------------------------------------------------------------------------
+# Editor sign-in
+# --------------------------------------------------------------------------
+
+
+def _editor_passwords() -> dict[str, str]:
+    try:
+        editors = st.secrets.get("editors")
+    except Exception:  # no secrets file
+        return {}
+    if not editors:
+        return {}
+    return {str(name): str(pw) for name, pw in dict(editors).items() if str(pw)}
+
+
+def editing_locked_down() -> bool:
+    return bool(_editor_passwords())
+
+
+def is_editor() -> bool:
+    if not editing_locked_down():
+        return True
+    name = st.session_state.get("editor_name")
+    return name is not None and name in _editor_passwords()
+
+
+def sign_in() -> None:
+    """on_click callback for the sign-in button."""
+    now = time.time()
+    if now < st.session_state.get("sign_in_locked_until", 0):
+        flash("error", "Too many wrong passwords. Wait a minute and try again.")
+        return
+    entered = str(st.session_state.get("sign_in_password", ""))
+    st.session_state["sign_in_password"] = ""
+    for name, pw in _editor_passwords().items():
+        if hmac.compare_digest(entered.encode(), pw.encode()):
+            st.session_state["editor_name"] = name
+            st.session_state["sign_in_attempts"] = 0
+            flash("success", f"Signed in as {name}. You can now edit tonight's night.")
+            return
+    attempts = st.session_state.get("sign_in_attempts", 0) + 1
+    st.session_state["sign_in_attempts"] = attempts
+    if attempts >= MAX_SIGN_IN_ATTEMPTS:
+        st.session_state["sign_in_locked_until"] = now + SIGN_IN_LOCKOUT_SECONDS
+        st.session_state["sign_in_attempts"] = 0
+    flash("error", "That password isn't right.")
+
+
+def sign_out() -> None:
+    st.session_state["editor_name"] = None
+    flash("info", "Signed out. You're now in view-only mode.")
+
+
+def render_sign_in_box() -> None:
+    if not editing_locked_down():
+        st.warning("Anyone with the link can edit. Add an [editors] list in "
+                   "Streamlit secrets to restrict editing.")
+        return
+    if is_editor():
+        st.caption(f"✏️ Signed in as **{st.session_state['editor_name']}**")
+        st.button("Sign out", on_click=sign_out, width="stretch")
+        return
+    with st.expander("🔑 Coordinator sign-in"):
+        st.text_input("Password", type="password", key="sign_in_password")
+        st.button("Sign in", on_click=sign_in, type="primary", width="stretch")
+
+
+# --------------------------------------------------------------------------
 # Session state
 # --------------------------------------------------------------------------
 
 
 def init_state() -> None:
+    # Tonight's players / draws / finals are NOT here: they live in the shared
+    # store (see tonight()) so every device sees the same night.
     defaults: dict[str, Any] = {
-        "players_list": [],          # [{id, name, round_1_score..round_4_score}]
-        "match_assignments": {},     # {} until draws are generated (see generate_draws)
-        "finals": None,              # locked finals snapshot, or None
         "view_round": 1,
         "flash": None,               # (level, message) shown once after a rerun
         "blueprint_error": None,
         "history_error": None,
+        "persist_error": None,
+        "editor_name": None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -569,9 +743,9 @@ def init_state() -> None:
 
 
 def reset_tonight() -> None:
-    st.session_state["players_list"] = []
-    st.session_state["match_assignments"] = {}
-    st.session_state["finals"] = None
+    if not is_editor():
+        return
+    tonight().update(_blank_tonight())
     st.session_state["view_round"] = 1
     st.session_state["new_player_name"] = ""
     st.session_state["regulars_pick"] = []
@@ -585,7 +759,7 @@ def reset_tonight() -> None:
 
 
 def draws_locked() -> bool:
-    return bool(st.session_state["match_assignments"])
+    return bool(tonight()["match_assignments"])
 
 
 def flash(level: str, message: str) -> None:
@@ -601,7 +775,7 @@ def show_flash() -> None:
 
 
 def player_by_id(pid: str) -> dict | None:
-    return next((p for p in st.session_state["players_list"] if p["id"] == pid), None)
+    return next((p for p in tonight()["players_list"] if p["id"] == pid), None)
 
 
 def player_name(pid: str) -> str:
@@ -622,7 +796,7 @@ def _add_name(raw: Any) -> tuple[bool, str]:
     if draws_locked():
         return False, ("Draws are locked. Clear the draws on the Matchmaking tab "
                        "before adding more players.")
-    players = st.session_state["players_list"]
+    players = tonight()["players_list"]
     if any(p["name"].casefold() == name.casefold() for p in players):
         return False, (f"'{name}' is already checked in. Add a surname initial "
                        "to tell two players apart.")
@@ -635,6 +809,8 @@ def _add_name(raw: Any) -> tuple[bool, str]:
 
 def add_player() -> None:
     """on_click callback for the free-text Add Player button (new walk-ins)."""
+    if not is_editor():
+        return
     added, msg = _add_name(st.session_state.get("new_player_name", ""))
     if added:
         st.session_state["new_player_name"] = ""
@@ -645,6 +821,8 @@ def add_player() -> None:
 
 def add_selected_regulars() -> None:
     """on_click callback: check in everyone picked in the previous-players list."""
+    if not is_editor():
+        return
     picked = list(st.session_state.get("regulars_pick") or [])
     if not picked:
         flash("warning", "Pick one or more names from the list first.")
@@ -663,11 +841,13 @@ def add_selected_regulars() -> None:
 
 
 def remove_player(pid: str) -> None:
+    if not is_editor():
+        return
     if draws_locked():
         flash("warning", "Draws are locked, so players can't be removed.")
         return
-    before = st.session_state["players_list"]
-    st.session_state["players_list"] = [p for p in before if p["id"] != pid]
+    before = tonight()["players_list"]
+    tonight()["players_list"] = [p for p in before if p["id"] != pid]
 
 
 # --------------------------------------------------------------------------
@@ -676,7 +856,9 @@ def remove_player(pid: str) -> None:
 
 
 def generate_draws(blueprint: Blueprint) -> None:
-    players = st.session_state["players_list"]
+    if not is_editor():
+        return
+    players = tonight()["players_list"]
     count = len(players)
     if count < MIN_PLAYERS or count > MAX_PLAYERS:
         flash("warning", f"{count} player(s) checked in. Draws need between "
@@ -706,14 +888,15 @@ def generate_draws(blueprint: Blueprint) -> None:
         rounds[r] = draw_extra_round(blueprint.draws[count][BLUEPRINT_ROUNDS[0]],
                                      ids, rounds)
 
-    st.session_state["match_assignments"] = {
+    tonight()["match_assignments"] = {
         "total_present": count,
         "slot_map": slot_map,
         "rounds": rounds,
         "draw_id": uuid.uuid4().hex[:8],
         "source": blueprint.source_name,
+        "scored_rounds": [],
     }
-    st.session_state["finals"] = None
+    tonight()["finals"] = None
     st.session_state["view_round"] = 1
     zero_scores()
     try:
@@ -726,7 +909,7 @@ def generate_draws(blueprint: Blueprint) -> None:
 
 
 def zero_scores(rounds: bool = True, finals: bool = True) -> None:
-    for p in st.session_state["players_list"]:
+    for p in tonight()["players_list"]:
         if rounds:
             for k in ROUND_KEYS.values():
                 p[k] = 0
@@ -826,9 +1009,11 @@ def draw_extra_round(layout: list[CourtSlot], ids: list[str],
 
 def clear_draws() -> None:
     """on_click callback: drop the draws so the roster can be edited again."""
+    if not is_editor():
+        return
     st.session_state["confirm_clear_draws"] = False
-    st.session_state["match_assignments"] = {}
-    st.session_state["finals"] = None
+    tonight()["match_assignments"] = {}
+    tonight()["finals"] = None
     zero_scores()
     flash("info", "Draws and scores cleared. The roster can be edited again.")
 
@@ -856,6 +1041,18 @@ def versus_line(match_type: str, names: list[str]) -> str:
 TYPE_ICON = {DOUBLES: "👥", AMERICANS: "🔺", SINGLES: "👤", BYE: "💤"}
 
 
+def side_scores_md(match_type: str, player_ids: list[str], score_key: str) -> str:
+    """'Score: 3 - 1' for a court, using the first player of each side."""
+    sides = court_sides(match_type, player_ids)
+    if len(sides) != 2:
+        return ""
+    vals = []
+    for side in sides:
+        p = player_by_id(side[0]) if side else None
+        vals.append(int(p.get(score_key, 0) or 0) if p else 0)
+    return f"\n\n🎾 **Score: {vals[0]} – {vals[1]}**"
+
+
 def render_court_card(title: str, subtitle: str, body_md: str) -> None:
     with st.container(border=True):
         st.markdown(f"#### {title}")
@@ -878,7 +1075,7 @@ def court_grid(cards: list[tuple[str, str, str]], per_row: int = 2) -> None:
 
 def build_leaderboard() -> pd.DataFrame:
     rows = []
-    for p in st.session_state["players_list"]:
+    for p in tonight()["players_list"]:
         scores = [int(p.get(ROUND_KEYS[r], 0) or 0) for r in ROUNDS]
         rows.append({"Player": p["name"], **{f"R{r}": s for r, s in zip(ROUNDS, scores)},
                      "Total Points": sum(scores), "_id": p["id"]})
@@ -951,12 +1148,26 @@ def final_placings(finals: dict) -> pd.DataFrame:
 # --------------------------------------------------------------------------
 
 
+def render_viewer_sidebar() -> None:
+    with st.sidebar:
+        st.header("🎾 Tonight")
+        players = tonight()["players_list"]
+        with st.container(border=True):
+            st.metric("Checked in tonight", len(players))
+            for i, p in enumerate(players, start=1):
+                st.markdown(f"{i}. {p['name']}")
+        st.caption("👀 View only. This page refreshes every "
+                   f"{VIEW_REFRESH_SECONDS} seconds.")
+        render_sign_in_box()
+
+
 def render_sidebar(blueprint: Blueprint | None) -> None:
     with st.sidebar:
+        render_sign_in_box()
         st.header("🚪 Door Terminal")
 
         history = read_history()
-        checked_in = {p["name"].casefold() for p in st.session_state["players_list"]}
+        checked_in = {p["name"].casefold() for p in tonight()["players_list"]}
         regulars = [r for r in previous_players(history, today_str())
                     if r["name"].casefold() not in checked_in]
         labels = {r["name"]: regular_label(r) for r in regulars}
@@ -987,7 +1198,7 @@ def render_sidebar(blueprint: Blueprint | None) -> None:
             if draws_locked():
                 st.caption("Roster is locked while draws are active.")
 
-        players = st.session_state["players_list"]
+        players = tonight()["players_list"]
         with st.container(border=True):
             st.metric("Checked in tonight", len(players))
             if not players:
@@ -1048,9 +1259,111 @@ def render_sidebar(blueprint: Blueprint | None) -> None:
 # --------------------------------------------------------------------------
 
 
-def render_matchmaking(blueprint: Blueprint | None) -> None:
-    count = len(st.session_state["players_list"])
+def render_matchmaking(blueprint: Blueprint | None, editable: bool) -> None:
+    count = len(tonight()["players_list"])
+    ma = tonight()["match_assignments"]
 
+    if not editable:
+        if not ma:
+            st.info(f"The draws haven't been made yet · {count} players checked in. "
+                    "This page updates automatically.")
+            return
+    else:
+        render_draw_controls(blueprint, count)
+        if not ma:
+            st.info("Check players in from the sidebar, then generate the draws.")
+            return
+        with st.expander("🔓 Clear draws (to change the roster)"):
+            st.caption(f"This removes the current draws and all Round 1-{ROUNDS[-1]} "
+                       "and finals scores.")
+            sure = st.checkbox("Yes, clear the draws and scores",
+                               key="confirm_clear_draws")
+            st.button("Clear draws", disabled=not sure, on_click=clear_draws)
+
+    if st.session_state.get("view_round") not in ma["rounds"]:
+        st.session_state["view_round"] = min(ma["rounds"])
+    st.selectbox("Round to view", ROUNDS, key="view_round", format_func=round_label)
+    rnd = st.session_state["view_round"]
+    courts = ma["rounds"][rnd]
+    scored = rnd in ma.get("scored_rounds", [])
+
+    st.subheader(f"Round {rnd} - {ma['total_present']} players")
+    if rnd in APP_DRAWN_ROUNDS:
+        st.caption(f"Round {rnd} isn't in the blueprint, so the app drew it: same "
+                   "courts as Round 1, seated to avoid repeat partners and "
+                   "opponents from earlier rounds.")
+    with st.container():
+        cards = []
+        for c in courts:
+            names = [player_name(pid) for pid in c["player_ids"]]
+            icon = TYPE_ICON.get(c["match_type"], "🎾")
+            body = versus_line(c["match_type"], names)
+            if scored:
+                body += side_scores_md(c["match_type"], c["player_ids"], ROUND_KEYS[rnd])
+            cards.append((f"Court {c['court']}",
+                          f"{icon} {c['match_type'] or 'Match'}", body))
+        court_grid(cards)
+
+        on_court = {pid for c in courts for pid in c["player_ids"]}
+        resting = [p["name"] for p in tonight()["players_list"]
+                   if p["id"] not in on_court]
+        if resting:
+            st.info("💤 Resting this round: " + ", ".join(resting))
+
+    if editable:
+        render_score_form(f"Round {rnd}", courts, ROUND_KEYS[rnd],
+                          f"{ma['draw_id']}_{rnd}",
+                          on_save=lambda: mark_round_scored(rnd))
+
+
+def mark_round_scored(rnd: int) -> None:
+    ma = tonight()["match_assignments"]
+    if ma and rnd not in ma.setdefault("scored_rounds", []):
+        ma["scored_rounds"].append(rnd)
+    # Last regular round in: build the finals straight away.
+    if live_stage() == "finals" and tonight()["finals"] is None and len(tonight()["players_list"]) >= 2:
+        lock_finals()
+
+
+def live_stage() -> int | str | None:
+    """The round being played now, "finals" once all rounds are in, or None."""
+    ma = tonight()["match_assignments"]
+    if not ma:
+        return None
+    scored = set(ma.get("scored_rounds", []))
+    for r in ROUNDS:
+        if r not in scored:
+            return r
+    return "finals"
+
+
+def follow_live_stage() -> None:
+    """Jump this screen to the live round / finals whenever play moves on.
+
+    Runs before the tabs and round picker are drawn. A person can still
+    pick an earlier round; they're only moved when the live stage changes.
+    """
+    stage = live_stage()
+    if stage == st.session_state.get("seen_stage"):
+        return
+    st.session_state["seen_stage"] = stage
+    if isinstance(stage, int):
+        st.session_state["view_round"] = stage
+        st.session_state["main_tab"] = TAB_DRAWS
+    elif stage == "finals":
+        st.session_state["main_tab"] = TAB_FINALS
+
+
+def round_label(r: int) -> str:
+    ma = tonight()["match_assignments"] or {}
+    if r in ma.get("scored_rounds", []):
+        return f"Round {r} ✓"
+    if r == live_stage():
+        return f"Round {r} · now playing"
+    return f"Round {r}"
+
+
+def render_draw_controls(blueprint: Blueprint | None, count: int) -> None:
     with st.container(border=True):
         left, right = st.columns([3, 2], vertical_alignment="center")
         with left:
@@ -1068,46 +1381,6 @@ def render_matchmaking(blueprint: Blueprint | None) -> None:
         if not draws_locked() and not MIN_PLAYERS <= count <= MAX_PLAYERS:
             st.warning(f"Draws need between {MIN_PLAYERS} and {MAX_PLAYERS} players "
                        f"(currently {count}).")
-
-    ma = st.session_state["match_assignments"]
-    if not ma:
-        st.info("Check players in from the sidebar, then generate the draws.")
-        return
-
-    with st.expander("🔓 Clear draws (to change the roster)"):
-        st.caption(f"This removes the current draws and all Round 1-{ROUNDS[-1]} "
-                   "and finals scores.")
-        sure = st.checkbox("Yes, clear the draws and scores", key="confirm_clear_draws")
-        st.button("Clear draws", disabled=not sure, on_click=clear_draws)
-
-    st.selectbox("Round to view", ROUNDS, key="view_round",
-                 format_func=lambda r: f"Round {r}")
-    rnd = st.session_state["view_round"]
-    courts = ma["rounds"][rnd]
-
-    st.subheader(f"Round {rnd} - {ma['total_present']} players")
-    if rnd in APP_DRAWN_ROUNDS:
-        st.caption(f"Round {rnd} isn't in the blueprint, so the app drew it: same "
-                   "courts as Round 1, seated to avoid repeat partners and "
-                   "opponents from earlier rounds.")
-    with st.container():
-        cards = []
-        for c in courts:
-            names = [player_name(pid) for pid in c["player_ids"]]
-            icon = TYPE_ICON.get(c["match_type"], "🎾")
-            cards.append((f"Court {c['court']}",
-                          f"{icon} {c['match_type'] or 'Match'}",
-                          versus_line(c["match_type"], names)))
-        court_grid(cards)
-
-        on_court = {pid for c in courts for pid in c["player_ids"]}
-        resting = [p["name"] for p in st.session_state["players_list"]
-                   if p["id"] not in on_court]
-        if resting:
-            st.info("💤 Resting this round: " + ", ".join(resting))
-
-    render_score_form(f"Round {rnd}", courts, ROUND_KEYS[rnd],
-                      f"{ma['draw_id']}_{rnd}")
 
 
 def court_sides(match_type: str, player_ids: list[str]) -> list[list[str]]:
@@ -1135,7 +1408,7 @@ def render_score_form(title: str, courts: list[dict], score_key: str,
         (str(c["court"]), court_sides(c["match_type"], c["player_ids"])) for c in courts
     ]
     placed = {pid for c in courts for pid in c["player_ids"]}
-    resting = [p["id"] for p in st.session_state["players_list"] if p["id"] not in placed]
+    resting = [p["id"] for p in tonight()["players_list"] if p["id"] not in placed]
 
     def side_key(court: str, side_no: int) -> str:
         return f"score_{form_id}_{court}_{side_no}"
@@ -1184,16 +1457,23 @@ def render_score_form(title: str, courts: list[dict], score_key: str,
             if p is not None:
                 p[score_key] = 0
 
+        finals_before = tonight()["finals"] is not None
         if on_save is not None:
             on_save()
+        stage = live_stage()
         if mismatched:
             flash("warning", f"{title} scores saved, but these courts don't add up "
                              f"to {GAMES_PER_COURT} games: " + ", ".join(mismatched)
                              + ". Check and re-save if that's a typo.")
-        elif score_key != FINALS_KEY and st.session_state["finals"] is not None:
+        elif score_key != FINALS_KEY and finals_before:
             flash("warning", f"{title} scores saved. The finals were locked "
                              "before this change - unlock and re-lock them on the "
                              "Finals tab if the finals courts should change.")
+        elif score_key != FINALS_KEY and stage == "finals":
+            flash("success", f"{title} scores saved. All rounds are in, so the "
+                             "finals have been drawn from the leaderboard.")
+        elif score_key != FINALS_KEY and isinstance(stage, int):
+            flash("success", f"{title} scores saved. Now showing Round {stage}.")
         else:
             flash("success", f"{title} scores saved.")
         st.rerun()
@@ -1229,17 +1509,29 @@ def render_leaderboard() -> None:
 # --------------------------------------------------------------------------
 
 
+def lock_finals() -> pd.DataFrame:
+    """Snapshot the leaderboard and build the cascade finals courts."""
+    board = build_leaderboard()
+    zero_scores(rounds=False, finals=True)
+    tonight()["finals"] = {"courts": build_finals(board),
+                           "id": uuid.uuid4().hex[:8], "scored": False}
+    return board
+
+
 def _mark_finals_scored() -> None:
-    if st.session_state["finals"] is not None:
-        st.session_state["finals"]["scored"] = True
+    if tonight()["finals"] is not None:
+        tonight()["finals"]["scored"] = True
 
 
-def render_finals() -> None:
-    players = st.session_state["players_list"]
-    finals = st.session_state["finals"]
+def render_finals(editable: bool) -> None:
+    players = tonight()["players_list"]
+    finals = tonight()["finals"]
 
     with st.container(border=True):
         st.subheader("🥇 Cascade Finals")
+        if finals is None and not editable:
+            st.info("The finals haven't been set yet. This page updates automatically.")
+            return
         if finals is None:
             st.caption("Check the leaderboard first. Locking takes a snapshot of the "
                        "current rankings and builds the finals courts from it.")
@@ -1248,37 +1540,38 @@ def render_finals() -> None:
             disabled = len(players) < 2
             if st.button("🔒 Lock Leaderboard & Build Finals", type="primary",
                          disabled=disabled, width="stretch"):
-                board = build_leaderboard()
-                zero_scores(rounds=False, finals=True)
-                st.session_state["finals"] = {"courts": build_finals(board),
-                                              "id": uuid.uuid4().hex[:8],
-                                              "scored": False}
+                board = lock_finals()
                 if board["Total Points"].sum() == 0:
                     flash("warning", "Finals locked, but no scores have been saved yet.")
                 st.rerun()
             return
 
-        st.caption("Unlocking throws away any finals scores entered so far.")
-        if st.button("🔓 Unlock finals (re-check leaderboard)"):
-            st.session_state["finals"] = None
-            zero_scores(rounds=False, finals=True)
-            st.rerun()
+        if editable:
+            st.caption("Unlocking throws away any finals scores entered so far.")
+            if st.button("🔓 Unlock finals (re-check leaderboard)"):
+                tonight()["finals"] = None
+                zero_scores(rounds=False, finals=True)
+                st.rerun()
 
     cards = []
     for c in finals["courts"]:
         names = [f"#{rank} {name}" for rank, name, _pid in c["players"]]
         icon = TYPE_ICON.get(c["match_type"], "🎾")
+        body = versus_line(c["match_type"], names)
+        if finals.get("scored"):
+            body += side_scores_md(c["match_type"], c["player_ids"], FINALS_KEY)
         cards.append((f"Court {c['court']} - {c['label']}",
-                      f"{icon} {c['match_type']}",
-                      versus_line(c["match_type"], names)))
+                      f"{icon} {c['match_type']}", body))
     court_grid(cards)
 
-    playable = [c for c in finals["courts"] if c["match_type"] != BYE]
-    render_score_form("Finals", playable, FINALS_KEY, f"finals_{finals['id']}",
-                      on_save=_mark_finals_scored)
+    if editable:
+        playable = [c for c in finals["courts"] if c["match_type"] != BYE]
+        render_score_form("Finals", playable, FINALS_KEY, f"finals_{finals['id']}",
+                          on_save=_mark_finals_scored)
 
     if not finals.get("scored"):
-        st.info("Save the finals scores to reveal the Top 4.")
+        st.info("Save the finals scores to reveal the Top 4." if editable
+                else "The Top 4 appears here once the finals results are in.")
         return
 
     placings = final_placings(finals)
@@ -1311,20 +1604,47 @@ def main() -> None:
                        initial_sidebar_state="expanded")
     init_state()
 
-    blueprint = get_blueprint()
-    render_sidebar(blueprint)
+    store = _shared_store()
+    editable = is_editor()
 
     st.title(f"🎾 {APP_TITLE}")
     show_flash()
+    if store.get("load_error") and editable:
+        st.warning(store["load_error"])
+    if st.session_state.get("persist_error") and editable:
+        st.warning(st.session_state["persist_error"])
 
+    if editable:
+        blueprint = get_blueprint()
+        render_sidebar(blueprint)
+        render_tabs(blueprint, editable=True)
+        persist_tonight_if_changed()
+    else:
+        render_viewer_sidebar()
+        render_live_view()
+
+
+TAB_DRAWS = "🎯 Draws"
+TAB_BOARD = "🏆 Live Leaderboard"
+TAB_FINALS = "🥇 Finals & Top 4"
+
+
+def render_tabs(blueprint: Blueprint | None, editable: bool) -> None:
+    follow_live_stage()
     tab_draw, tab_board, tab_finals = st.tabs(
-        ["🎯 Matchmaking", "🏆 Live Leaderboard", "🥇 Finals & Top 4"])
+        [TAB_DRAWS, TAB_BOARD, TAB_FINALS], key="main_tab", on_change="rerun")
     with tab_draw:
-        render_matchmaking(blueprint)
+        render_matchmaking(blueprint, editable)
     with tab_board:
         render_leaderboard()
     with tab_finals:
-        render_finals()
+        render_finals(editable)
+
+
+@st.fragment(run_every=VIEW_REFRESH_SECONDS)
+def render_live_view() -> None:
+    """Viewer screen; re-runs on its own so scores appear without a refresh."""
+    render_tabs(None, editable=False)
 
 
 if __name__ == "__main__":

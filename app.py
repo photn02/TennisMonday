@@ -6,11 +6,20 @@ A single-file Streamlit app, designed for an iPad at the club door, that:
 
 * checks players in (sidebar "Door Terminal"),
 * generates Rounds 1-4 from the draw blueprint spreadsheet
-  (draw_blueprints_4_to_30.xlsx),
+  (draw_blueprints_4_to_30.xlsx) and draws Round 5 itself (see below),
 * records games won per side each round (4 games per court; partners
   share their side's score),
 * shows a live leaderboard, and
-* builds the Round 5 cascade finals from the locked leaderboard.
+* builds the cascade finals from the locked leaderboard, records the
+  finals results and announces the Top 4 / final placings.
+
+Round 5
+-------
+The blueprint only covers Rounds 1-4. Round 5 uses the same court layout as
+the blueprint's Round 1 for tonight's headcount, and the app picks who goes
+where so that people partner and face each other as little as possible a
+second time, and so that players who already had a singles/Americans court
+are put back on doubles where possible.
 
 Blueprint spreadsheet schema
 ----------------------------
@@ -83,7 +92,9 @@ except ImportError:  # pragma: no cover - app still works with the CSV store
 APP_TITLE = "Monday Night Social Tennis"
 MIN_PLAYERS = 4
 MAX_PLAYERS = 30
-ROUNDS = (1, 2, 3, 4)
+ROUNDS = (1, 2, 3, 4, 5)           # regular rounds played before the finals
+BLUEPRINT_ROUNDS = (1, 2, 3, 4)    # rounds supplied by the blueprint sheet
+APP_DRAWN_ROUNDS = tuple(r for r in ROUNDS if r not in BLUEPRINT_ROUNDS)
 BLUEPRINT_FILENAME = "draw_blueprints_4_to_30.xlsx"
 BLUEPRINT_PATH = Path(
     os.environ.get(
@@ -106,6 +117,7 @@ BYE = "Bye"
 SLOTS_PER_TYPE = {DOUBLES: 4, AMERICANS: 3, SINGLES: 2, BYE: 1}
 
 ROUND_KEYS = {r: f"round_{r}_score" for r in ROUNDS}
+FINALS_KEY = "finals_score"
 
 # Each court plays 4 games per round (every player serves one), so a side
 # can win 0-4 games and the two sides on a court add up to 4.
@@ -283,7 +295,7 @@ def _parse_sheet(raw: pd.DataFrame, sheet_name: str) -> pd.DataFrame | None:
 
 def _validate(total: int, rounds: dict[int, list[CourtSlot]]) -> list[str]:
     issues: list[str] = []
-    for r in ROUNDS:
+    for r in BLUEPRINT_ROUNDS:
         courts = rounds.get(r, [])
         if not courts:
             issues.append(f"Round {r} has no courts.")
@@ -545,7 +557,7 @@ def init_state() -> None:
     defaults: dict[str, Any] = {
         "players_list": [],          # [{id, name, round_1_score..round_4_score}]
         "match_assignments": {},     # {} until draws are generated (see generate_draws)
-        "finals": None,              # locked Round 5 snapshot, or None
+        "finals": None,              # locked finals snapshot, or None
         "view_round": 1,
         "flash": None,               # (level, message) shown once after a rerun
         "blueprint_error": None,
@@ -617,7 +629,7 @@ def _add_name(raw: Any) -> tuple[bool, str]:
     if len(players) >= MAX_PLAYERS:
         return False, f"The blueprint only covers up to {MAX_PLAYERS} players."
     players.append({"id": uuid.uuid4().hex, "name": name,
-                    **{k: 0 for k in ROUND_KEYS.values()}})
+                    **{k: 0 for k in ROUND_KEYS.values()}, FINALS_KEY: 0})
     return True, name
 
 
@@ -683,13 +695,16 @@ def generate_draws(blueprint: Blueprint) -> None:
     slot_map = {slot: pid for slot, pid in enumerate(ids, start=1)}
 
     rounds: dict[int, list[dict]] = {}
-    for r in ROUNDS:
+    for r in BLUEPRINT_ROUNDS:
         rounds[r] = [{
             "court": cs.court,
             "match_type": cs.match_type,
             "slots": list(cs.slots),
             "player_ids": [slot_map[s] for s in cs.slots],
         } for cs in blueprint.draws[count][r]]
+    for r in APP_DRAWN_ROUNDS:
+        rounds[r] = draw_extra_round(blueprint.draws[count][BLUEPRINT_ROUNDS[0]],
+                                     ids, rounds)
 
     st.session_state["match_assignments"] = {
         "total_present": count,
@@ -700,16 +715,113 @@ def generate_draws(blueprint: Blueprint) -> None:
     }
     st.session_state["finals"] = None
     st.session_state["view_round"] = 1
-    for p in players:
-        for k in ROUND_KEYS.values():
-            p[k] = 0
+    zero_scores()
     try:
         record_attendance(today_str(), [p["name"] for p in players])
-        flash("success", f"Draws generated for {count} players across Rounds 1-4. "
+        flash("success", f"Draws generated for {count} players across Rounds 1-{ROUNDS[-1]}. "
                          "Tonight's attendance has been saved.")
     except HistoryError as exc:
         flash("warning", f"Draws generated for {count} players, but tonight's "
                          f"attendance could not be saved: {exc}")
+
+
+def zero_scores(rounds: bool = True, finals: bool = True) -> None:
+    for p in st.session_state["players_list"]:
+        if rounds:
+            for k in ROUND_KEYS.values():
+                p[k] = 0
+        if finals:
+            p[FINALS_KEY] = 0
+
+
+def _pair(a: str, b: str) -> tuple[str, str]:
+    return (a, b) if a < b else (b, a)
+
+
+def draw_extra_round(layout: list[CourtSlot], ids: list[str],
+                     played: dict[int, list[dict]], restarts: int = 40) -> list[dict]:
+    """Draw a round the blueprint doesn't cover, avoiding repeats.
+
+    Uses the court layout (courts, match types, players per court) of one
+    blueprint round, then searches for the seating with the lowest cost:
+      3 points per repeated partner pairing,
+      1 point per repeated opponent pairing,
+      2 points per extra singles/Americans court for the same player.
+    Random restarts + pairwise swaps; fast enough for 30 players.
+    """
+    partners: dict[tuple[str, str], int] = {}
+    opponents: dict[tuple[str, str], int] = {}
+    odd_courts: dict[str, int] = {}
+    for courts in played.values():
+        for c in courts:
+            sides = court_sides(c["match_type"], c["player_ids"])
+            for side in sides:
+                for i, a in enumerate(side):
+                    for b in side[i + 1:]:
+                        partners[_pair(a, b)] = partners.get(_pair(a, b), 0) + 1
+            if len(sides) == 2:
+                for a in sides[0]:
+                    for b in sides[1]:
+                        opponents[_pair(a, b)] = opponents.get(_pair(a, b), 0) + 1
+            if c["match_type"] != DOUBLES:
+                for a in c["player_ids"]:
+                    odd_courts[a] = odd_courts.get(a, 0) + 1
+
+    sizes = [len(cs.slots) for cs in layout]
+    n_seats = sum(sizes)
+
+    def split(order: list[str]) -> list[list[str]]:
+        out, pos = [], 0
+        for size in sizes:
+            out.append(order[pos:pos + size])
+            pos += size
+        return out
+
+    def cost(order: list[str]) -> int:
+        total = 0
+        for cs, group in zip(layout, split(order)):
+            sides = court_sides(cs.match_type, group)
+            for side in sides:
+                for i, a in enumerate(side):
+                    for b in side[i + 1:]:
+                        total += 3 * partners.get(_pair(a, b), 0)
+            if len(sides) == 2:
+                for a in sides[0]:
+                    for b in sides[1]:
+                        total += opponents.get(_pair(a, b), 0)
+            if cs.match_type != DOUBLES:
+                total += sum(2 * odd_courts.get(a, 0) for a in group)
+        return total
+
+    rng = random.Random(random.SystemRandom().random())
+    best_order, best_cost = list(ids), None
+    for _ in range(restarts):
+        order = list(ids)
+        rng.shuffle(order)
+        current = cost(order)
+        improved = True
+        while improved and current > 0:
+            improved = False
+            for i in range(n_seats):
+                for j in range(i + 1, len(order)):
+                    order[i], order[j] = order[j], order[i]
+                    trial = cost(order)
+                    if trial < current:
+                        current, improved = trial, True
+                    else:
+                        order[i], order[j] = order[j], order[i]
+        if best_cost is None or current < best_cost:
+            best_order, best_cost = list(order), current
+        if best_cost == 0:
+            break
+
+    return [{
+        "court": cs.court,
+        "match_type": cs.match_type,
+        "slots": [],
+        "player_ids": group,
+        "app_drawn": True,
+    } for cs, group in zip(layout, split(best_order))]
 
 
 def clear_draws() -> None:
@@ -717,9 +829,7 @@ def clear_draws() -> None:
     st.session_state["confirm_clear_draws"] = False
     st.session_state["match_assignments"] = {}
     st.session_state["finals"] = None
-    for p in st.session_state["players_list"]:
-        for k in ROUND_KEYS.values():
-            p[k] = 0
+    zero_scores()
     flash("info", "Draws and scores cleared. The roster can be edited again.")
 
 
@@ -773,7 +883,8 @@ def build_leaderboard() -> pd.DataFrame:
         rows.append({"Player": p["name"], **{f"R{r}": s for r, s in zip(ROUNDS, scores)},
                      "Total Points": sum(scores), "_id": p["id"]})
     if not rows:
-        return pd.DataFrame(columns=["Player", "R1", "R2", "R3", "R4", "Total Points", "_id"])
+        return pd.DataFrame(columns=["Player", *[f"R{r}" for r in ROUNDS],
+                                     "Total Points", "_id"])
     df = pd.DataFrame(rows)
     df["_name_key"] = df["Player"].str.casefold()
     df = df.sort_values(["Total Points", "_name_key"], ascending=[False, True],
@@ -783,13 +894,13 @@ def build_leaderboard() -> pd.DataFrame:
 
 
 # --------------------------------------------------------------------------
-# Round 5 cascade finals
+# Cascade finals
 # --------------------------------------------------------------------------
 
 
 def build_finals(board: pd.DataFrame) -> list[dict]:
     """Group the ranked players into courts of 4, handling the remainder."""
-    ranked = [(int(rank), row["Player"]) for rank, row in board.iterrows()]
+    ranked = [(int(rank), row["Player"], row["_id"]) for rank, row in board.iterrows()]
     courts = []
     for court_no, start in enumerate(range(0, len(ranked), 4), start=1):
         group = ranked[start:start + 4]
@@ -804,8 +915,35 @@ def build_finals(board: pd.DataFrame) -> list[dict]:
         else:
             label, mtype = "Bye / Rest Slot", BYE
         courts.append({"court": court_no, "label": label, "match_type": mtype,
-                       "players": group})
+                       "players": group,                      # [(rank, name, id)]
+                       "player_ids": [pid for _r, _n, pid in group]})
     return courts
+
+
+def final_placings(finals: dict) -> pd.DataFrame:
+    """Overall finishing order after the finals.
+
+    Courts finish in cascade order (Court 1 = places 1-4, Court 2 = 5-8 ...).
+    On each court, players are ordered by finals games won, then by their
+    pre-finals leaderboard rank (so the winning pair lists its higher-ranked
+    player first).
+    """
+    rows = []
+    for c in finals["courts"]:
+        on_court = []
+        for rank, name, pid in c["players"]:
+            p = player_by_id(pid)
+            games = int(p.get(FINALS_KEY, 0) or 0) if p else 0
+            total = sum(int(p.get(ROUND_KEYS[r], 0) or 0) for r in ROUNDS) if p else 0
+            on_court.append((-games, rank, name, games, total, c["court"]))
+        for _neg, rank, name, games, total, court in sorted(on_court):
+            rows.append({"Player": name, "Finals Court": court,
+                         "Finals Games": games if c["match_type"] != BYE else None,
+                         "Pre-finals Rank": rank, "Rounds Total": total})
+    df = pd.DataFrame(rows)
+    df["Finals Games"] = df["Finals Games"].astype("Int64")  # blank for a bye
+    df.index = pd.RangeIndex(start=1, stop=len(df) + 1, name="Place")
+    return df
 
 
 # --------------------------------------------------------------------------
@@ -937,7 +1075,8 @@ def render_matchmaking(blueprint: Blueprint | None) -> None:
         return
 
     with st.expander("🔓 Clear draws (to change the roster)"):
-        st.caption("This removes the current draws and all Round 1-4 scores.")
+        st.caption(f"This removes the current draws and all Round 1-{ROUNDS[-1]} "
+                   "and finals scores.")
         sure = st.checkbox("Yes, clear the draws and scores", key="confirm_clear_draws")
         st.button("Clear draws", disabled=not sure, on_click=clear_draws)
 
@@ -947,6 +1086,10 @@ def render_matchmaking(blueprint: Blueprint | None) -> None:
     courts = ma["rounds"][rnd]
 
     st.subheader(f"Round {rnd} - {ma['total_present']} players")
+    if rnd in APP_DRAWN_ROUNDS:
+        st.caption(f"Round {rnd} isn't in the blueprint, so the app drew it: same "
+                   "courts as Round 1, seated to avoid repeat partners and "
+                   "opponents from earlier rounds.")
     with st.container():
         cards = []
         for c in courts:
@@ -963,7 +1106,8 @@ def render_matchmaking(blueprint: Blueprint | None) -> None:
         if resting:
             st.info("💤 Resting this round: " + ", ".join(resting))
 
-    render_score_form(rnd, courts)
+    render_score_form(f"Round {rnd}", courts, ROUND_KEYS[rnd],
+                      f"{ma['draw_id']}_{rnd}")
 
 
 def court_sides(match_type: str, player_ids: list[str]) -> list[list[str]]:
@@ -975,19 +1119,17 @@ def court_sides(match_type: str, player_ids: list[str]) -> list[list[str]]:
     return [player_ids]  # bye / unexpected shape: one group
 
 
-def render_score_form(rnd: int, courts: list[dict]) -> None:
+def render_score_form(title: str, courts: list[dict], score_key: str,
+                      form_id: str, on_save: Any = None) -> None:
     """One 0-4 box per side. Partners share their side's games won.
 
     Each court plays GAMES_PER_COURT games (every player serves one), so the
     two sides on a court should add up to exactly GAMES_PER_COURT.
     """
-    st.subheader(f"📝 Round {rnd} scores")
+    st.subheader(f"📝 {title} scores")
     st.caption(f"Enter games won by each side (0-{GAMES_PER_COURT}). Each court "
                f"plays {GAMES_PER_COURT} games, so both sides should add up to "
                f"{GAMES_PER_COURT}.")
-    ma = st.session_state["match_assignments"]
-    score_key = ROUND_KEYS[rnd]
-
     # (court label, [side player ids, ...]) in the same order as the cards.
     entries: list[tuple[str, list[list[str]]]] = [
         (str(c["court"]), court_sides(c["match_type"], c["player_ids"])) for c in courts
@@ -996,12 +1138,12 @@ def render_score_form(rnd: int, courts: list[dict]) -> None:
     resting = [p["id"] for p in st.session_state["players_list"] if p["id"] not in placed]
 
     def side_key(court: str, side_no: int) -> str:
-        return f"score_{ma['draw_id']}_{rnd}_{court}_{side_no}"
+        return f"score_{form_id}_{court}_{side_no}"
 
     def side_label(side: list[str]) -> str:
         return " & ".join(player_name(pid) for pid in side)
 
-    with st.form(key=f"score_form_{ma['draw_id']}_{rnd}", border=True):
+    with st.form(key=f"score_form_{form_id}", border=True):
         for court, sides in entries:
             with st.container(border=True):
                 cols = st.columns([1] + [4] * len(sides), vertical_alignment="bottom")
@@ -1017,7 +1159,7 @@ def render_score_form(rnd: int, courts: list[dict]) -> None:
         if resting:
             st.caption("Resting this round (no score): "
                        + ", ".join(player_name(pid) for pid in resting))
-        saved = st.form_submit_button(f"💾 Save Round {rnd} Scores", type="primary",
+        saved = st.form_submit_button(f"💾 Save {title} Scores", type="primary",
                                       width="stretch")
 
     if saved:
@@ -1042,15 +1184,18 @@ def render_score_form(rnd: int, courts: list[dict]) -> None:
             if p is not None:
                 p[score_key] = 0
 
+        if on_save is not None:
+            on_save()
         if mismatched:
-            flash("warning", f"Round {rnd} scores saved, but these courts don't add up "
+            flash("warning", f"{title} scores saved, but these courts don't add up "
                              f"to {GAMES_PER_COURT} games: " + ", ".join(mismatched)
                              + ". Check and re-save if that's a typo.")
-        elif st.session_state["finals"] is not None:
-            flash("warning", f"Round {rnd} scores saved. The finals were locked "
-                             "before this change - re-lock them on the Finals tab.")
+        elif score_key != FINALS_KEY and st.session_state["finals"] is not None:
+            flash("warning", f"{title} scores saved. The finals were locked "
+                             "before this change - unlock and re-lock them on the "
+                             "Finals tab if the finals courts should change.")
         else:
-            flash("success", f"Round {rnd} scores saved.")
+            flash("success", f"{title} scores saved.")
         st.rerun()
 
 
@@ -1084,39 +1229,76 @@ def render_leaderboard() -> None:
 # --------------------------------------------------------------------------
 
 
+def _mark_finals_scored() -> None:
+    if st.session_state["finals"] is not None:
+        st.session_state["finals"]["scored"] = True
+
+
 def render_finals() -> None:
     players = st.session_state["players_list"]
     finals = st.session_state["finals"]
 
     with st.container(border=True):
-        st.subheader("🥇 Round 5 - Cascade Finals")
+        st.subheader("🥇 Cascade Finals")
         if finals is None:
             st.caption("Check the leaderboard first. Locking takes a snapshot of the "
                        "current rankings and builds the finals courts from it.")
             if not draws_locked():
-                st.info("Generate and play Rounds 1-4 before the finals.")
+                st.info(f"Generate and play Rounds 1-{ROUNDS[-1]} before the finals.")
             disabled = len(players) < 2
             if st.button("🔒 Lock Leaderboard & Build Finals", type="primary",
                          disabled=disabled, width="stretch"):
                 board = build_leaderboard()
-                st.session_state["finals"] = {"courts": build_finals(board)}
+                zero_scores(rounds=False, finals=True)
+                st.session_state["finals"] = {"courts": build_finals(board),
+                                              "id": uuid.uuid4().hex[:8],
+                                              "scored": False}
                 if board["Total Points"].sum() == 0:
                     flash("warning", "Finals locked, but no scores have been saved yet.")
                 st.rerun()
             return
 
+        st.caption("Unlocking throws away any finals scores entered so far.")
         if st.button("🔓 Unlock finals (re-check leaderboard)"):
             st.session_state["finals"] = None
+            zero_scores(rounds=False, finals=True)
             st.rerun()
 
     cards = []
     for c in finals["courts"]:
-        names = [f"#{rank} {name}" for rank, name in c["players"]]
+        names = [f"#{rank} {name}" for rank, name, _pid in c["players"]]
         icon = TYPE_ICON.get(c["match_type"], "🎾")
         cards.append((f"Court {c['court']} - {c['label']}",
                       f"{icon} {c['match_type']}",
                       versus_line(c["match_type"], names)))
     court_grid(cards)
+
+    playable = [c for c in finals["courts"] if c["match_type"] != BYE]
+    render_score_form("Finals", playable, FINALS_KEY, f"finals_{finals['id']}",
+                      on_save=_mark_finals_scored)
+
+    if not finals.get("scored"):
+        st.info("Save the finals scores to reveal the Top 4.")
+        return
+
+    placings = final_placings(finals)
+    with st.container(border=True):
+        st.subheader("🏆 Tonight's Top 4")
+        medals = ["🥇", "🥈", "🥉", "🏅"]
+        cols = st.columns(4)
+        for col, (place, row), medal in zip(cols, placings.head(4).iterrows(), medals):
+            with col:
+                with st.container(border=True):
+                    st.markdown(f"### {medal} {place}")
+                    st.markdown(f"**{row['Player']}**")
+                    st.caption(f"Finals games: {row['Finals Games']} · "
+                               f"Pre-finals rank #{row['Pre-finals Rank']}")
+        st.caption("Top 4 = the Championship court, ordered by finals games won; "
+                   "partners on the same score are split by pre-finals rank.")
+
+    with st.expander("📋 Full final placings"):
+        st.dataframe(placings, width="stretch",
+                     height=min(38 * (len(placings) + 1) + 4, 1200))
 
 
 # --------------------------------------------------------------------------
@@ -1136,7 +1318,7 @@ def main() -> None:
     show_flash()
 
     tab_draw, tab_board, tab_finals = st.tabs(
-        ["🎯 Matchmaking", "🏆 Live Leaderboard", "🥇 Round 5 Finals"])
+        ["🎯 Matchmaking", "🏆 Live Leaderboard", "🥇 Finals & Top 4"])
     with tab_draw:
         render_matchmaking(blueprint)
     with tab_board:

@@ -87,6 +87,7 @@ from __future__ import annotations
 
 import hmac
 import io
+import itertools
 import json
 import os
 import threading
@@ -1041,8 +1042,36 @@ def versus_line(match_type: str, names: list[str]) -> str:
 TYPE_ICON = {DOUBLES: "👥", AMERICANS: "🔺", SINGLES: "👤", BYE: "💤"}
 
 
+def americans_possible(points: list[int]) -> bool:
+    """Can 3 players' Americans points come from GAMES_PER_COURT games?
+
+    Each game is one player alone against the other two: if the lone player
+    wins they get 1 point, if the pair wins they each get 1 point.
+    """
+    if len(points) != 3:
+        return False
+    outcomes = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (0, 1, 1), (1, 0, 1), (1, 1, 0)]
+    for games in itertools.combinations_with_replacement(outcomes, GAMES_PER_COURT):
+        if [sum(g[i] for g in games) for i in range(3)] == list(points):
+            return True
+    return False
+
+
+def score_groups(match_type: str, player_ids: list[str]) -> list[list[str]]:
+    """Who shares one score box: one per side, but one per player in Americans."""
+    if match_type == AMERICANS and len(player_ids) == 3:
+        return [[pid] for pid in player_ids]
+    return court_sides(match_type, player_ids)
+
+
 def side_scores_md(match_type: str, player_ids: list[str], score_key: str) -> str:
     """'Score: 3 - 1' for a court, using the first player of each side."""
+    if match_type == AMERICANS and len(player_ids) == 3:
+        parts = []
+        for pid in player_ids:
+            p = player_by_id(pid)
+            parts.append(f"{player_name(pid)} {int(p.get(score_key, 0) or 0) if p else 0}")
+        return "\n\n🎾 **Points: " + " · ".join(parts) + "**"
     sides = court_sides(match_type, player_ids)
     if len(sides) != 2:
         return ""
@@ -1397,18 +1426,24 @@ def court_sides(match_type: str, player_ids: list[str]) -> list[list[str]]:
 
 def render_score_form(title: str, courts: list[dict], score_key: str,
                       form_id: str, on_save: Any = None) -> None:
-    """One 0-4 box per side. Partners share their side's games won.
+    """Score entry. Each court plays GAMES_PER_COURT games.
 
-    Each court plays GAMES_PER_COURT games (every player serves one), so the
-    two sides on a court should add up to exactly GAMES_PER_COURT.
+    Doubles / Singles: one 0-4 box per side (partners share it); the two
+    sides should add up to GAMES_PER_COURT.
+    Americans: one 0-4 box per player. Each game one player is alone against
+    the other two; a lone winner gets 1 point, a winning pair gets 1 point
+    each. So the court's points total between 4 and 8, and the app checks the
+    three numbers could really happen.
     """
     st.subheader(f"📝 {title} scores")
-    st.caption(f"Enter games won by each side (0-{GAMES_PER_COURT}). Each court "
-               f"plays {GAMES_PER_COURT} games, so both sides should add up to "
-               f"{GAMES_PER_COURT}.")
-    # (court label, [side player ids, ...]) in the same order as the cards.
-    entries: list[tuple[str, list[list[str]]]] = [
-        (str(c["court"]), court_sides(c["match_type"], c["player_ids"])) for c in courts
+    st.caption(f"Doubles & Singles: games won by each side (0-{GAMES_PER_COURT}, "
+               f"both sides add up to {GAMES_PER_COURT}). Americans: points for "
+               f"each player (0-{GAMES_PER_COURT}) - a lone winner gets 1 point, "
+               "a winning pair gets 1 point each.")
+    # (court label, match type, [score group player ids, ...]) as on the cards.
+    entries: list[tuple[str, str, list[list[str]]]] = [
+        (str(c["court"]), c["match_type"], score_groups(c["match_type"], c["player_ids"]))
+        for c in courts
     ]
     placed = {pid for c in courts for pid in c["player_ids"]}
     resting = [p["id"] for p in tonight()["players_list"] if p["id"] not in placed]
@@ -1420,10 +1455,11 @@ def render_score_form(title: str, courts: list[dict], score_key: str,
         return " & ".join(player_name(pid) for pid in side)
 
     with st.form(key=f"score_form_{form_id}", border=True):
-        for court, sides in entries:
+        for court, mtype, sides in entries:
             with st.container(border=True):
                 cols = st.columns([1] + [4] * len(sides), vertical_alignment="bottom")
-                cols[0].markdown(f"**Ct {court}**")
+                cols[0].markdown(f"**Ct {court}**"
+                                 + ("  \n*Americans*" if mtype == AMERICANS else ""))
                 for side_no, side in enumerate(sides):
                     first = player_by_id(side[0]) if side else None
                     current = int(first.get(score_key, 0) or 0) if first else 0
@@ -1440,7 +1476,7 @@ def render_score_form(title: str, courts: list[dict], score_key: str,
 
     if saved:
         mismatched: list[str] = []
-        for court, sides in entries:
+        for court, mtype, sides in entries:
             values = []
             for side_no, side in enumerate(sides):
                 raw = st.session_state.get(side_key(court, side_no), 0)
@@ -1453,7 +1489,11 @@ def render_score_form(title: str, courts: list[dict], score_key: str,
                     p = player_by_id(pid)
                     if p is not None:
                         p[score_key] = games
-            if len(sides) == 2 and sum(values) != GAMES_PER_COURT:
+            if mtype == AMERICANS and len(sides) == 3:
+                if not americans_possible(values):
+                    mismatched.append(f"Court {court} Americans "
+                                      f"({'-'.join(map(str, values))})")
+            elif len(sides) == 2 and sum(values) != GAMES_PER_COURT:
                 mismatched.append(f"Court {court} ({values[0]}-{values[1]})")
         for pid in resting:
             p = player_by_id(pid)
@@ -1467,7 +1507,7 @@ def render_score_form(title: str, courts: list[dict], score_key: str,
         stage = live_stage()
         if mismatched:
             flash("warning", f"{title} scores saved, but these courts don't add up "
-                             f"to {GAMES_PER_COURT} games: " + ", ".join(mismatched)
+                             f"over {GAMES_PER_COURT} games: " + ", ".join(mismatched)
                              + ". Check and re-save if that's a typo.")
         elif score_key != FINALS_KEY and finals_before:
             flash("warning", f"{title} scores saved. The finals were locked "

@@ -1282,7 +1282,9 @@ def render_matchmaking(blueprint: Blueprint | None, editable: bool) -> None:
 
     if st.session_state.get("view_round") not in ma["rounds"]:
         st.session_state["view_round"] = min(ma["rounds"])
-    st.selectbox("Round to view", ROUNDS, key="view_round", format_func=round_label)
+    st.caption(progress_caption())
+    st.selectbox("Round to view", ROUNDS, key="view_round",
+                 format_func=lambda r: f"Round {r}")
     rnd = st.session_state["view_round"]
     courts = ma["rounds"][rnd]
     scored = rnd in ma.get("scored_rounds", [])
@@ -1354,13 +1356,14 @@ def follow_live_stage() -> None:
         st.session_state["main_tab"] = TAB_FINALS
 
 
-def round_label(r: int) -> str:
+def progress_caption() -> str:
     ma = tonight()["match_assignments"] or {}
-    if r in ma.get("scored_rounds", []):
-        return f"Round {r} ✓"
-    if r == live_stage():
-        return f"Round {r} · now playing"
-    return f"Round {r}"
+    done = sorted(ma.get("scored_rounds", []))
+    stage = live_stage()
+    now = ("🏁 All rounds done, finals next" if stage == "finals"
+           else f"🎾 Now playing: Round {stage}")
+    done_txt = f"✓ Scores in: Round {', '.join(map(str, done))}" if done else ""
+    return " · ".join(t for t in (now, done_txt) if t)
 
 
 def render_draw_controls(blueprint: Blueprint | None, count: int) -> None:
@@ -1458,6 +1461,7 @@ def render_score_form(title: str, courts: list[dict], score_key: str,
                 p[score_key] = 0
 
         finals_before = tonight()["finals"] is not None
+        stage_before = live_stage()
         if on_save is not None:
             on_save()
         stage = live_stage()
@@ -1469,10 +1473,10 @@ def render_score_form(title: str, courts: list[dict], score_key: str,
             flash("warning", f"{title} scores saved. The finals were locked "
                              "before this change - unlock and re-lock them on the "
                              "Finals tab if the finals courts should change.")
-        elif score_key != FINALS_KEY and stage == "finals":
+        elif score_key != FINALS_KEY and stage == "finals" and stage != stage_before:
             flash("success", f"{title} scores saved. All rounds are in, so the "
                              "finals have been drawn from the leaderboard.")
-        elif score_key != FINALS_KEY and isinstance(stage, int):
+        elif score_key != FINALS_KEY and isinstance(stage, int) and stage != stage_before:
             flash("success", f"{title} scores saved. Now showing Round {stage}.")
         else:
             flash("success", f"{title} scores saved.")

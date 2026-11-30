@@ -456,6 +456,74 @@ def _clean_history(df: pd.DataFrame) -> pd.DataFrame:
     return df.sort_values(["date", "name"]).reset_index(drop=True)
 
 
+def _service_email() -> str:
+    """The service account's email (not a secret; needed for sharing)."""
+    settings = _sheet_settings()
+    return str(settings[1].get("client_email", "")) if settings else ""
+
+
+def _google_api_message(exc: BaseException) -> tuple[int | None, str]:
+    """(HTTP status, Google's own error text) from an exception chain."""
+    seen = 0
+    while exc is not None and seen < 5:
+        resp = getattr(exc, "response", None)
+        if resp is not None and hasattr(resp, "status_code"):
+            text = ""
+            try:
+                text = resp.json().get("error", {}).get("message", "")
+            except Exception:
+                text = getattr(resp, "text", "") or ""
+            return resp.status_code, " ".join(str(text).split())[:300]
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return None, ""
+
+
+def describe_sheet_error(exc: BaseException) -> str:
+    """Plain-English reason a Google Sheet call failed. Never shows secrets."""
+    email = _service_email() or "the client_email in your secrets"
+    share_hint = (f"Open the Google Sheet, press Share, and add {email} as an "
+                  "Editor.")
+    api_hint = ("In Google Cloud console, open the project the service account "
+                "belongs to and enable both 'Google Sheets API' and "
+                "'Google Drive API'.")
+    status, google_text = _google_api_message(exc)
+    name = type(exc).__name__
+
+    if gspread is not None and isinstance(exc, gspread.exceptions.NoValidUrlKeyFound):
+        return ("history_sheet_url doesn't look like a Google Sheet link. Copy the "
+                "full address from the browser bar while the sheet is open "
+                "(https://docs.google.com/spreadsheets/d/...).")
+    if (gspread is not None and isinstance(exc, gspread.exceptions.SpreadsheetNotFound)) \
+            or status == 404:
+        return ("Sheet not found (404). Check history_sheet_url is the right link. "
+                + share_hint)
+    if isinstance(exc, PermissionError) or status == 403:
+        detail = f" Google says: \"{google_text}\"" if google_text else ""
+        if "has not been used" in google_text or "disabled" in google_text:
+            return f"Permission denied (403): an API is switched off. {api_hint}{detail}"
+        return (f"Permission denied (403). {share_hint} If it's already shared, "
+                f"{api_hint[0].lower()}{api_hint[1:]}{detail}")
+    if isinstance(exc, KeyError):
+        return (f"The [gcp_service_account] secret is missing the field {exc}. "
+                "Paste every field from the downloaded JSON key file.")
+    text = str(exc)
+    if any(k in text for k in ("deserialize", "PEM", "private key", "private_key",
+                               "Could not parse", "MalformedError", "padding")) \
+            or name in ("MalformedError", "Error") and "key" in text.lower():
+        return ("The private_key in your secrets can't be read. Paste it on one "
+                "line in double quotes, exactly as in the JSON file, keeping the "
+                "\\n parts (\"-----BEGIN PRIVATE KEY-----\\n...\\n-----END "
+                "PRIVATE KEY-----\\n\").")
+    if "invalid_grant" in text or "JWT" in text:
+        return ("Google rejected the service account sign-in (invalid_grant). The "
+                "key may have been deleted or the private_key/client_email don't "
+                "match. Create a new JSON key and paste it into secrets again.")
+    if status is not None:
+        return f"Google returned an error ({status}): {google_text or name}"
+    return f"{name}: {text[:300]}" if text else f"{name} (no further details)"
+
+
 def _open_worksheet(tab: str = HISTORY_TAB, header: list[str] | None = HISTORY_COLUMNS):
     settings = _sheet_settings()
     if settings is None or gspread is None:
@@ -475,7 +543,7 @@ def _open_worksheet(tab: str = HISTORY_TAB, header: list[str] | None = HISTORY_C
     except HistoryError:
         raise
     except Exception as exc:
-        raise HistoryError(f"Could not open the Google Sheet: {exc}") from exc
+        raise HistoryError(f"Could not open the Google Sheet. {describe_sheet_error(exc)}") from exc
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -486,7 +554,7 @@ def _read_history_cached(backend: str) -> pd.DataFrame:
         except HistoryError:
             raise
         except Exception as exc:
-            raise HistoryError(f"Could not read the Google Sheet: {exc}") from exc
+            raise HistoryError(f"Could not read the Google Sheet. {describe_sheet_error(exc)}") from exc
         return _clean_history(pd.DataFrame(records))
     if not HISTORY_PATH.is_file():
         return pd.DataFrame(columns=HISTORY_COLUMNS)
@@ -520,7 +588,7 @@ def write_history(df: pd.DataFrame) -> None:
         except HistoryError:
             raise
         except Exception as exc:
-            raise HistoryError(f"Could not save to the Google Sheet: {exc}") from exc
+            raise HistoryError(f"Could not save to the Google Sheet. {describe_sheet_error(exc)}") from exc
     else:
         try:
             HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -613,7 +681,8 @@ def _load_persisted_tonight() -> tuple[dict, str | None]:
             raw = ""
         return (_restore_types(json.loads(raw)) if raw.strip() else _blank_tonight()), None
     except Exception as exc:
-        return _blank_tonight(), f"Could not load the saved night: {exc}"
+        reason = str(exc) if isinstance(exc, HistoryError) else describe_sheet_error(exc)
+        return _blank_tonight(), f"Could not load the saved night. {reason}"
 
 
 def _save_persisted_tonight(dump: str) -> None:
@@ -652,7 +721,9 @@ def persist_tonight_if_changed() -> None:
             st.session_state["persist_error"] = None
         except Exception as exc:
             st.session_state["persist_error"] = (
-                f"Tonight's data is shared, but couldn't be backed up: {exc}")
+                "Tonight's data is shared, but couldn't be backed up. "
+                + (str(exc) if isinstance(exc, HistoryError)
+                   else describe_sheet_error(exc)))
 
 
 # --------------------------------------------------------------------------
@@ -1257,6 +1328,10 @@ def render_sidebar(blueprint: Blueprint | None) -> None:
         with st.expander("🗂️ Attendance history"):
             nights = history["date"].nunique()
             people = history["name"].str.casefold().nunique()
+            if _sheet_settings() and gspread is None:
+                st.error("Google Sheet secrets are set, but the gspread package "
+                         "isn't installed. Add 'gspread' and 'google-auth' to "
+                         "requirements.txt and redeploy.")
             if history_backend() == "sheet":
                 st.caption(f"Saved in your Google Sheet · {nights} nights, "
                            f"{people} players.")

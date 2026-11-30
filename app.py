@@ -7,7 +7,8 @@ A single-file Streamlit app, designed for an iPad at the club door, that:
 * checks players in (sidebar "Door Terminal"),
 * generates Rounds 1-4 from the draw blueprint spreadsheet
   (draw_blueprints_4_to_30.xlsx),
-* records each player's game score per round,
+* records games won per side each round (4 games per court; partners
+  share their side's score),
 * shows a live leaderboard, and
 * builds the Round 5 cascade finals from the locked leaderboard.
 
@@ -38,6 +39,19 @@ may sit below a title row.
 The file is looked up at $DRAW_BLUEPRINT_PATH, else next to this script.
 If it cannot be found, the sidebar offers an upload box.
 
+Attendance history (for the "previous players" picker)
+-------------------------------------------------------
+Each time draws are generated, tonight's date and names are saved, one row
+per player: date | name. Storage, in order of preference:
+
+1. Google Sheet - when Streamlit secrets contain `history_sheet_url` and a
+   `[gcp_service_account]` block. Survives restarts and redeploys. The app
+   writes to a tab called "Attendance" (created if missing).
+2. Local CSV - $ATTENDANCE_HISTORY_PATH, else attendance_history.csv next
+   to this script. On Streamlit Community Cloud this file is wiped when the
+   app restarts, so download a backup from the sidebar after each night and
+   upload it again if the list comes up empty.
+
 Run:  streamlit run app.py
 """
 
@@ -49,11 +63,18 @@ import random
 import re
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
+
+try:  # Optional: only needed when attendance is kept in a Google Sheet.
+    import gspread
+except ImportError:  # pragma: no cover - app still works with the CSV store
+    gspread = None
 
 # --------------------------------------------------------------------------
 # Constants
@@ -71,6 +92,13 @@ BLUEPRINT_PATH = Path(
     )
 )
 
+APP_DIR = Path(__file__).resolve().parent
+HISTORY_PATH = Path(os.environ.get("ATTENDANCE_HISTORY_PATH",
+                                   str(APP_DIR / "attendance_history.csv")))
+HISTORY_TAB = "Attendance"
+HISTORY_COLUMNS = ["date", "name"]
+APP_TIMEZONE = os.environ.get("APP_TIMEZONE", "Australia/Sydney")
+
 DOUBLES = "Doubles"
 AMERICANS = "Americans"
 SINGLES = "Singles"
@@ -78,6 +106,10 @@ BYE = "Bye"
 SLOTS_PER_TYPE = {DOUBLES: 4, AMERICANS: 3, SINGLES: 2, BYE: 1}
 
 ROUND_KEYS = {r: f"round_{r}_score" for r in ROUNDS}
+
+# Each court plays 4 games per round (every player serves one), so a side
+# can win 0-4 games and the two sides on a court add up to 4.
+GAMES_PER_COURT = 4
 
 
 # --------------------------------------------------------------------------
@@ -333,6 +365,178 @@ def get_blueprint() -> Blueprint | None:
 
 
 # --------------------------------------------------------------------------
+# Attendance history (Google Sheet, or local CSV fallback)
+# --------------------------------------------------------------------------
+
+
+class HistoryError(Exception):
+    """Raised when attendance history cannot be read or written."""
+
+
+def today_str() -> str:
+    try:
+        tz = ZoneInfo(APP_TIMEZONE)
+    except Exception:  # unknown zone name or missing tz database
+        tz = None
+    return datetime.now(tz).date().isoformat()
+
+
+def _sheet_settings() -> tuple[str, dict] | None:
+    """(sheet url, service-account dict) if Google Sheets is configured."""
+    try:
+        url = st.secrets.get("history_sheet_url")
+        account = st.secrets.get("gcp_service_account")
+    except Exception:  # no secrets file at all
+        return None
+    if not url or not account:
+        return None
+    return str(url), dict(account)
+
+
+def history_backend() -> str:
+    return "sheet" if _sheet_settings() and gspread is not None else "csv"
+
+
+def _clean_history(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalise columns, drop blanks and duplicate (date, name) rows."""
+    if df is None or df.empty:
+        return pd.DataFrame(columns=HISTORY_COLUMNS)
+    df = df.rename(columns={c: str(c).strip().lower() for c in df.columns})
+    if not set(HISTORY_COLUMNS).issubset(df.columns):
+        raise HistoryError("History must have 'date' and 'name' columns.")
+    df = df[HISTORY_COLUMNS].copy()
+    df["name"] = df["name"].astype(str).map(lambda n: " ".join(n.split()))
+    parsed = pd.to_datetime(df["date"], errors="coerce")
+    df["date"] = parsed.dt.date.astype(str)
+    df = df[parsed.notna() & (df["name"] != "") & (df["name"].str.lower() != "nan")]
+    df["_key"] = df["name"].str.casefold()
+    df = df.drop_duplicates(["date", "_key"], keep="last").drop(columns="_key")
+    return df.sort_values(["date", "name"]).reset_index(drop=True)
+
+
+def _open_worksheet():
+    settings = _sheet_settings()
+    if settings is None or gspread is None:
+        raise HistoryError("Google Sheet is not configured.")
+    url, account = settings
+    try:
+        client = gspread.service_account_from_dict(account)
+        book = client.open_by_url(url)
+        try:
+            return book.worksheet(HISTORY_TAB)
+        except gspread.WorksheetNotFound:
+            ws = book.add_worksheet(HISTORY_TAB, rows=2000, cols=len(HISTORY_COLUMNS))
+            ws.update(range_name="A1", values=[HISTORY_COLUMNS])
+            return ws
+    except HistoryError:
+        raise
+    except Exception as exc:
+        raise HistoryError(f"Could not open the Google Sheet: {exc}") from exc
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _read_history_cached(backend: str) -> pd.DataFrame:
+    if backend == "sheet":
+        try:
+            records = _open_worksheet().get_all_records()
+        except HistoryError:
+            raise
+        except Exception as exc:
+            raise HistoryError(f"Could not read the Google Sheet: {exc}") from exc
+        return _clean_history(pd.DataFrame(records))
+    if not HISTORY_PATH.is_file():
+        return pd.DataFrame(columns=HISTORY_COLUMNS)
+    try:
+        return _clean_history(pd.read_csv(HISTORY_PATH, dtype=str))
+    except HistoryError:
+        raise
+    except Exception as exc:
+        raise HistoryError(f"Could not read {HISTORY_PATH.name}: {exc}") from exc
+
+
+def read_history() -> pd.DataFrame:
+    """Attendance history; an empty frame (plus a stored error) on failure."""
+    try:
+        df = _read_history_cached(history_backend())
+        st.session_state["history_error"] = None
+        return df
+    except HistoryError as exc:
+        st.session_state["history_error"] = str(exc)
+        return pd.DataFrame(columns=HISTORY_COLUMNS)
+
+
+def write_history(df: pd.DataFrame) -> None:
+    """Replace the whole stored history with df. Raises HistoryError."""
+    df = _clean_history(df)
+    if history_backend() == "sheet":
+        try:
+            ws = _open_worksheet()
+            ws.clear()
+            ws.update(range_name="A1", values=[HISTORY_COLUMNS] + df.values.tolist())
+        except HistoryError:
+            raise
+        except Exception as exc:
+            raise HistoryError(f"Could not save to the Google Sheet: {exc}") from exc
+    else:
+        try:
+            HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+            df.to_csv(HISTORY_PATH, index=False)
+        except OSError as exc:
+            raise HistoryError(f"Could not save {HISTORY_PATH.name}: {exc}") from exc
+    _read_history_cached.clear()
+
+
+def record_attendance(date: str, names: list[str]) -> None:
+    """Store tonight's roster, replacing any earlier save for the same date."""
+    current = _read_history_cached(history_backend())  # raises on failure
+    kept = current[current["date"] != date]
+    tonight = pd.DataFrame({"date": date, "name": names})
+    write_history(pd.concat([kept, tonight], ignore_index=True))
+
+
+def previous_players(history: pd.DataFrame, today: str) -> list[dict]:
+    """Past players, last session's players first, then most nights, then A-Z."""
+    past = history[history["date"] < today]
+    if past.empty:
+        return []
+    last_session = past["date"].max()
+    past = past.assign(_key=past["name"].str.casefold())
+    out = []
+    for _key, grp in past.groupby("_key"):
+        grp = grp.sort_values("date")
+        out.append({
+            "name": grp["name"].iloc[-1],          # most recent spelling
+            "nights": int(grp["date"].nunique()),
+            "last_seen": grp["date"].iloc[-1],
+            "played_last": bool((grp["date"] == last_session).any()),
+        })
+    out.sort(key=lambda r: (not r["played_last"], -r["nights"], r["name"].casefold()))
+    return out
+
+
+def regular_label(r: dict) -> str:
+    nights = f"{r['nights']} night" + ("s" if r["nights"] != 1 else "")
+    tick = "✅ last week · " if r["played_last"] else ""
+    return f"{r['name']}  ({tick}{nights})"
+
+
+def restore_history_upload() -> None:
+    """on_change callback: merge an uploaded history CSV into the store."""
+    upload = st.session_state.get("history_upload")
+    if upload is None:
+        return
+    try:
+        incoming = _clean_history(pd.read_csv(upload, dtype=str))
+        current = _read_history_cached(history_backend())
+        write_history(pd.concat([current, incoming], ignore_index=True))
+        flash("success", f"Restored {len(incoming)} attendance rows from {upload.name}.")
+    except HistoryError as exc:
+        flash("error", str(exc))
+    except Exception as exc:
+        flash("error", f"Could not read {upload.name}: {exc}")
+
+
+# --------------------------------------------------------------------------
 # Session state
 # --------------------------------------------------------------------------
 
@@ -345,6 +549,7 @@ def init_state() -> None:
         "view_round": 1,
         "flash": None,               # (level, message) shown once after a rerun
         "blueprint_error": None,
+        "history_error": None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -357,6 +562,7 @@ def reset_tonight() -> None:
     st.session_state["finals"] = None
     st.session_state["view_round"] = 1
     st.session_state["new_player_name"] = ""
+    st.session_state["regulars_pick"] = []
     st.session_state["confirm_reset"] = False
     st.session_state["confirm_clear_draws"] = False
     # Drop any widget state tied to old players / draws.
@@ -396,29 +602,52 @@ def player_name(pid: str) -> str:
 # --------------------------------------------------------------------------
 
 
-def add_player() -> None:
-    """on_click callback for the Add Player button."""
-    raw = st.session_state.get("new_player_name", "")
-    name = " ".join(str(raw).split())  # trim + collapse inner spaces
+def _add_name(raw: Any) -> tuple[bool, str]:
+    """Check a name in. Returns (added, message)."""
+    name = " ".join(str(raw or "").split())  # trim + collapse inner spaces
     if not name:
-        flash("warning", "Type a name before pressing Add Player.")
-        return
+        return False, "Type a name before pressing Add Player."
     if draws_locked():
-        flash("warning", "Draws are locked. Clear the draws on the Matchmaking tab "
-                         "before adding more players.")
-        return
+        return False, ("Draws are locked. Clear the draws on the Matchmaking tab "
+                       "before adding more players.")
     players = st.session_state["players_list"]
     if any(p["name"].casefold() == name.casefold() for p in players):
-        flash("warning", f"'{name}' is already checked in. Add a surname initial "
-                         "to tell two players apart.")
-        return
+        return False, (f"'{name}' is already checked in. Add a surname initial "
+                       "to tell two players apart.")
     if len(players) >= MAX_PLAYERS:
-        flash("warning", f"The blueprint only covers up to {MAX_PLAYERS} players.")
-        return
+        return False, f"The blueprint only covers up to {MAX_PLAYERS} players."
     players.append({"id": uuid.uuid4().hex, "name": name,
                     **{k: 0 for k in ROUND_KEYS.values()}})
-    st.session_state["new_player_name"] = ""
-    flash("success", f"Checked in {name}.")
+    return True, name
+
+
+def add_player() -> None:
+    """on_click callback for the free-text Add Player button (new walk-ins)."""
+    added, msg = _add_name(st.session_state.get("new_player_name", ""))
+    if added:
+        st.session_state["new_player_name"] = ""
+        flash("success", f"Checked in {msg}.")
+    else:
+        flash("warning", msg)
+
+
+def add_selected_regulars() -> None:
+    """on_click callback: check in everyone picked in the previous-players list."""
+    picked = list(st.session_state.get("regulars_pick") or [])
+    if not picked:
+        flash("warning", "Pick one or more names from the list first.")
+        return
+    added, problems = [], []
+    for name in picked:
+        ok, msg = _add_name(name)
+        (added if ok else problems).append(msg)
+    st.session_state["regulars_pick"] = []
+    parts = []
+    if added:
+        parts.append(f"Checked in {len(added)}: " + ", ".join(added) + ".")
+    if problems:
+        parts.append(" ".join(dict.fromkeys(problems)))
+    flash("warning" if problems else "success", " ".join(parts))
 
 
 def remove_player(pid: str) -> None:
@@ -474,7 +703,13 @@ def generate_draws(blueprint: Blueprint) -> None:
     for p in players:
         for k in ROUND_KEYS.values():
             p[k] = 0
-    flash("success", f"Draws generated for {count} players across Rounds 1-4.")
+    try:
+        record_attendance(today_str(), [p["name"] for p in players])
+        flash("success", f"Draws generated for {count} players across Rounds 1-4. "
+                         "Tonight's attendance has been saved.")
+    except HistoryError as exc:
+        flash("warning", f"Draws generated for {count} players, but tonight's "
+                         f"attendance could not be saved: {exc}")
 
 
 def clear_draws() -> None:
@@ -582,7 +817,31 @@ def render_sidebar(blueprint: Blueprint | None) -> None:
     with st.sidebar:
         st.header("🚪 Door Terminal")
 
+        history = read_history()
+        checked_in = {p["name"].casefold() for p in st.session_state["players_list"]}
+        regulars = [r for r in previous_players(history, today_str())
+                    if r["name"].casefold() not in checked_in]
+        labels = {r["name"]: regular_label(r) for r in regulars}
+        # Drop picks that are no longer offered (e.g. just checked in).
+        if "regulars_pick" in st.session_state:
+            st.session_state["regulars_pick"] = [
+                n for n in st.session_state["regulars_pick"] if n in labels]
+
         with st.container(border=True):
+            st.markdown("**Previous players**")
+            st.multiselect(
+                "Pick everyone who's here", options=list(labels),
+                format_func=lambda n: labels.get(n, n), key="regulars_pick",
+                placeholder=("Tap to choose names" if labels
+                             else "No previous players yet"),
+                disabled=draws_locked() or not labels,
+                help="Last week's players are listed first, then by how many "
+                     "nights they've played.")
+            st.button("➕ Add Selected", on_click=add_selected_regulars,
+                      width="stretch", disabled=draws_locked() or not labels)
+
+        with st.container(border=True):
+            st.markdown("**New walk-in**")
             st.text_input("Walk-in player's name", key="new_player_name",
                           placeholder="e.g. Sam K", disabled=draws_locked())
             st.button("➕ Add Player", on_click=add_player, type="primary",
@@ -616,6 +875,26 @@ def render_sidebar(blueprint: Blueprint | None) -> None:
                 st.error(st.session_state.get("blueprint_error") or "Blueprint not loaded.")
             st.file_uploader("Upload / replace blueprint (.xlsx)", type=["xlsx"],
                              key="blueprint_upload")
+
+        with st.expander("🗂️ Attendance history"):
+            nights = history["date"].nunique()
+            people = history["name"].str.casefold().nunique()
+            if history_backend() == "sheet":
+                st.caption(f"Saved in your Google Sheet · {nights} nights, "
+                           f"{people} players.")
+            else:
+                st.caption(f"Saved on this server only · {nights} nights, {people} "
+                           "players. Streamlit Cloud wipes this when the app "
+                           "restarts, so download a backup after each night.")
+            if st.session_state.get("history_error"):
+                st.error(st.session_state["history_error"])
+            st.download_button(
+                "⬇️ Download history (CSV)",
+                data=history.to_csv(index=False).encode("utf-8"),
+                file_name=f"attendance_history_{today_str()}.csv",
+                mime="text/csv", width="stretch", disabled=history.empty)
+            st.file_uploader("Restore / merge a history CSV", type=["csv"],
+                             key="history_upload", on_change=restore_history_upload)
 
         st.divider()
         with st.container(border=True):
@@ -687,45 +966,87 @@ def render_matchmaking(blueprint: Blueprint | None) -> None:
     render_score_form(rnd, courts)
 
 
+def court_sides(match_type: str, player_ids: list[str]) -> list[list[str]]:
+    """Split a court's players into the two competing sides."""
+    if match_type == DOUBLES and len(player_ids) == 4:
+        return [player_ids[:2], player_ids[2:]]
+    if match_type in (AMERICANS, SINGLES) and len(player_ids) in (2, 3):
+        return [player_ids[:1], player_ids[1:]]
+    return [player_ids]  # bye / unexpected shape: one group
+
+
 def render_score_form(rnd: int, courts: list[dict]) -> None:
+    """One 0-4 box per side. Partners share their side's games won.
+
+    Each court plays GAMES_PER_COURT games (every player serves one), so the
+    two sides on a court should add up to exactly GAMES_PER_COURT.
+    """
     st.subheader(f"📝 Round {rnd} scores")
+    st.caption(f"Enter games won by each side (0-{GAMES_PER_COURT}). Each court "
+               f"plays {GAMES_PER_COURT} games, so both sides should add up to "
+               f"{GAMES_PER_COURT}.")
     ma = st.session_state["match_assignments"]
     score_key = ROUND_KEYS[rnd]
 
-    # Order inputs court by court so they match the cards above.
-    ordered: list[tuple[str, str]] = []
-    for c in courts:
-        for pid in c["player_ids"]:
-            ordered.append((pid, f"Ct {c['court']}"))
-    placed = {pid for pid, _ in ordered}
-    for p in st.session_state["players_list"]:
-        if p["id"] not in placed:
-            ordered.append((p["id"], "Rest"))
+    # (court label, [side player ids, ...]) in the same order as the cards.
+    entries: list[tuple[str, list[list[str]]]] = [
+        (str(c["court"]), court_sides(c["match_type"], c["player_ids"])) for c in courts
+    ]
+    placed = {pid for c in courts for pid in c["player_ids"]}
+    resting = [p["id"] for p in st.session_state["players_list"] if p["id"] not in placed]
+
+    def side_key(court: str, side_no: int) -> str:
+        return f"score_{ma['draw_id']}_{rnd}_{court}_{side_no}"
+
+    def side_label(side: list[str]) -> str:
+        return " & ".join(player_name(pid) for pid in side)
 
     with st.form(key=f"score_form_{ma['draw_id']}_{rnd}", border=True):
-        cols = st.columns(4)
-        for i, (pid, where) in enumerate(ordered):
-            p = player_by_id(pid)
-            if p is None:
-                continue
-            with cols[i % 4]:
-                st.number_input(f"{where} · {p['name']}", min_value=0, max_value=99,
-                                step=1, value=int(p.get(score_key, 0) or 0),
-                                key=f"score_{ma['draw_id']}_{rnd}_{pid}")
+        for court, sides in entries:
+            with st.container(border=True):
+                cols = st.columns([1] + [4] * len(sides), vertical_alignment="bottom")
+                cols[0].markdown(f"**Ct {court}**")
+                for side_no, side in enumerate(sides):
+                    first = player_by_id(side[0]) if side else None
+                    current = int(first.get(score_key, 0) or 0) if first else 0
+                    with cols[side_no + 1]:
+                        st.number_input(side_label(side), min_value=0,
+                                        max_value=GAMES_PER_COURT, step=1,
+                                        value=min(current, GAMES_PER_COURT),
+                                        key=side_key(court, side_no))
+        if resting:
+            st.caption("Resting this round (no score): "
+                       + ", ".join(player_name(pid) for pid in resting))
         saved = st.form_submit_button(f"💾 Save Round {rnd} Scores", type="primary",
                                       width="stretch")
 
     if saved:
-        for pid, _ in ordered:
+        mismatched: list[str] = []
+        for court, sides in entries:
+            values = []
+            for side_no, side in enumerate(sides):
+                raw = st.session_state.get(side_key(court, side_no), 0)
+                try:
+                    games = min(max(0, int(raw or 0)), GAMES_PER_COURT)
+                except (TypeError, ValueError):
+                    games = 0
+                values.append(games)
+                for pid in side:
+                    p = player_by_id(pid)
+                    if p is not None:
+                        p[score_key] = games
+            if len(sides) == 2 and sum(values) != GAMES_PER_COURT:
+                mismatched.append(f"Court {court} ({values[0]}-{values[1]})")
+        for pid in resting:
             p = player_by_id(pid)
-            if p is None:
-                continue
-            value = st.session_state.get(f"score_{ma['draw_id']}_{rnd}_{pid}", 0)
-            try:
-                p[score_key] = max(0, int(value or 0))
-            except (TypeError, ValueError):
+            if p is not None:
                 p[score_key] = 0
-        if st.session_state["finals"] is not None:
+
+        if mismatched:
+            flash("warning", f"Round {rnd} scores saved, but these courts don't add up "
+                             f"to {GAMES_PER_COURT} games: " + ", ".join(mismatched)
+                             + ". Check and re-save if that's a typo.")
+        elif st.session_state["finals"] is not None:
             flash("warning", f"Round {rnd} scores saved. The finals were locked "
                              "before this change - re-lock them on the Finals tab.")
         else:

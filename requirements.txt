@@ -1,3 +1,6 @@
 streamlit==1.67.0
 pandas>=2.2,<3
 openpyxl>=3.1,<4
+gspread>=6,<7
+google-auth>=2.29
+tzdata

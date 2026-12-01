@@ -990,8 +990,11 @@ def render_past_weeks() -> None:
         st.error(f"That night's saved data couldn't be read: {exc}")
         return
     with showing_night(data):
-        top, draws, board = st.tabs(["🥇 Finals & Top 4", "🎯 Draws", "🏆 Leaderboard"])
+        top, fin, draws, board = st.tabs(["🏆 Top 4", "🥇 Finals", "🎯 Draws",
+                                          "📊 Leaderboard"])
         with top:
+            render_top4(archived=True)
+        with fin:
             render_finals(editable=False, archived=True)
         with draws:
             render_matchmaking(None, editable=False, key_prefix="past_",
@@ -1858,7 +1861,8 @@ def live_stage() -> int | str | None:
     for r in ROUNDS:
         if r not in scored:
             return r
-    return "finals"
+    finals = tonight()["finals"]
+    return "top4" if finals and finals.get("scored") else "finals"
 
 
 def follow_live_stage() -> None:
@@ -1876,6 +1880,8 @@ def follow_live_stage() -> None:
         st.session_state["main_tab"] = TAB_DRAWS
     elif stage == "finals":
         st.session_state["main_tab"] = TAB_FINALS
+    elif stage == "top4":
+        st.session_state["main_tab"] = TAB_TOP4
 
 
 def progress_caption() -> str:
@@ -1883,6 +1889,7 @@ def progress_caption() -> str:
     done = sorted(ma.get("scored_rounds", []))
     stage = live_stage()
     now = ("🏁 All rounds done, finals next" if stage == "finals"
+           else "🏆 Finals done - see the Top 4 tab" if stage == "top4"
            else f"🎾 Now playing: Round {stage}")
     done_txt = f"✓ Scores in: Round {', '.join(map(str, done))}" if done else ""
     return " · ".join(t for t in (now, done_txt) if t)
@@ -2124,12 +2131,23 @@ def render_finals(editable: bool, archived: bool = False) -> None:
 
     if not finals.get("scored"):
         st.info("Save the finals scores to reveal the Top 4." if editable
-                else "The Top 4 appears here once the finals results are in.")
-        return
+                else "The Top 4 appears on the 🏆 Top 4 tab once the finals "
+                     "results are in.")
+    else:
+        st.success("Finals results are in - see the 🏆 Top 4 tab.")
 
+
+def render_top4(archived: bool = False) -> None:
+    """Top 4 podium + full final placings (needs saved finals scores)."""
+    finals = tonight()["finals"]
+    if not finals or not finals.get("scored"):
+        st.info("No finals results were saved for this night." if archived else
+                "The Top 4 appears here once the finals scores are in. "
+                "This page updates automatically.")
+        return
     placings = final_placings(finals)
     with st.container(border=True):
-        st.subheader("🏆 Tonight's Top 4")
+        st.subheader("🏆 Top 4" if archived else "🏆 Tonight's Top 4")
         medals = ["🥇", "🥈", "🥉", "🏅"]
         cols = st.columns(4)
         for col, (place, row), medal in zip(cols, placings.head(4).iterrows(), medals):
@@ -2180,15 +2198,16 @@ def main() -> None:
 
 
 TAB_DRAWS = "🎯 Draws"
-TAB_BOARD = "🏆 Live Leaderboard"
-TAB_FINALS = "🥇 Finals & Top 4"
+TAB_BOARD = "📊 Live Leaderboard"
+TAB_FINALS = "🥇 Finals"
+TAB_TOP4 = "🏆 Top 4"
 TAB_PAST = "📅 Past weeks"
 
 
 def render_tabs(blueprint: Blueprint | None, editable: bool) -> None:
     follow_live_stage()
-    tab_draw, tab_board, tab_finals, tab_past = st.tabs(
-        [TAB_DRAWS, TAB_BOARD, TAB_FINALS, TAB_PAST], key="main_tab",
+    tab_draw, tab_board, tab_finals, tab_top4, tab_past = st.tabs(
+        [TAB_DRAWS, TAB_BOARD, TAB_FINALS, TAB_TOP4, TAB_PAST], key="main_tab",
         on_change="rerun")
     with tab_draw:
         render_matchmaking(blueprint, editable)
@@ -2196,6 +2215,8 @@ def render_tabs(blueprint: Blueprint | None, editable: bool) -> None:
         render_leaderboard()
     with tab_finals:
         render_finals(editable)
+    with tab_top4:
+        render_top4()
     with tab_past:
         render_past_weeks()
 

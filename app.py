@@ -1606,7 +1606,8 @@ def final_placings(finals: dict) -> pd.DataFrame:
         for _neg, rank, name, games, total, court in sorted(on_court):
             rows.append({"Player": name, "Finals Court": court,
                          "Finals Games": games if c["match_type"] != BYE else None,
-                         "Pre-finals Rank": rank, "Rounds Total": total})
+                         "Pre-finals Rank": rank, "Rounds Total": total,
+                         "Total Score": total + games})
     df = pd.DataFrame(rows)
     df["Finals Games"] = df["Finals Games"].astype("Int64")  # blank for a bye
     df.index = pd.RangeIndex(start=1, stop=len(df) + 1, name="Place")
@@ -2161,7 +2162,8 @@ def render_top4(archived: bool = False) -> None:
                    "partners on the same score are split by pre-finals rank.")
 
     with st.expander("📋 Full final placings"):
-        st.dataframe(placings, width="stretch",
+        st.caption("Total Score = points from Rounds 1-5 plus finals points.")
+        st.dataframe(placings[["Player", "Total Score"]], width="stretch",
                      height=min(38 * (len(placings) + 1) + 4, 1200))
 
 
